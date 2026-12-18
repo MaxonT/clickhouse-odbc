@@ -1,0 +1,61 @@
+name: ODBC parameter regression
+on:
+  push:
+    branches: ['tmp/ci-*']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 2
+          path: source
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y build-essential cmake perl unixodbc unixodbc-dev clang-18
+      - name: Start ClickHouse
+        run: |
+          docker compose -f source/test/docker-compose.yml up -d
+          curl -sS --fail --retry 30 --retry-delay 2 --retry-all-errors --max-time 10 http://localhost:8123/ping
+      - name: Configure
+        run: |
+          mkdir -p run
+          CC=clang-18 CXX=clang++-18 cmake -S source -B build \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_ASM_COMPILER=clang-18 \
+            -DCMAKE_BUILD_TYPE=Debug -DODBC_PROVIDER=UnixODBC \
+            -DTEST_DSN_LIST='ClickHouse DSN (ANSI);ClickHouse DSN (Unicode)' -DBUILD_TESTING=YES
+          printf '[ClickHouse ODBC Driver (ANSI)]\nDriver = %s/build/driver/libclickhouseodbc.so\n[ClickHouse ODBC Driver (Unicode)]\nDriver = %s/build/driver/libclickhouseodbcw.so\n' "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" > run/.odbcinst.ini
+          printf '[ClickHouse DSN (ANSI)]\nDriver = ClickHouse ODBC Driver (ANSI)\nUrl = http://localhost:8123\n[ClickHouse DSN (Unicode)]\nDriver = ClickHouse ODBC Driver (Unicode)\nUrl = http://localhost:8123\n' > run/.odbc.ini
+      - name: Confirm regression fails on original code
+        env:
+          ODBCSYSINI: ''
+          ODBCINSTINI: ${{ github.workspace }}/run/.odbcinst.ini
+          ODBCINI: ${{ github.workspace }}/run/.odbc.ini
+          GTEST_FILTER: DescriptorTest.ParameterQueriesIgnoreExtraBindings
+        run: |
+          git -C source show HEAD^:driver/api/impl/impl.cpp > source/driver/api/impl/impl.cpp
+          cmake --build build --config Debug --parallel 2
+          set +e
+          ctest --test-dir build --output-on-failure --no-tests=error --build-config Debug -R 'client-it-dsn-' 2>&1 | tee baseline.log
+          result=${PIPESTATUS[0]}
+          set -e
+          test "$result" -ne 0
+          grep -F 'DescriptorTest.ParameterQueriesIgnoreExtraBindings' baseline.log
+          grep -F 'Expected equality of these values' baseline.log
+      - name: Verify patched code and repository tests
+        env:
+          ODBCSYSINI: ''
+          ODBCINSTINI: ${{ github.workspace }}/run/.odbcinst.ini
+          ODBCINI: ${{ github.workspace }}/run/.odbc.ini
+          DSN: ClickHouse DSN (ANSI)
+        run: |
+          git -C source checkout HEAD -- driver/api/impl/impl.cpp
+          cmake --build build --config Debug --parallel 2
+          ctest --test-dir build --output-on-failure --no-tests=error --build-config Debug -E '(.*-ut.*|-dsn-[45]$)' -LE tls
+          ctest --test-dir build --output-on-failure --no-tests=error --build-config Debug -R '.*-ut.*'
